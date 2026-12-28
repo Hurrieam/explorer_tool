@@ -1,708 +1,325 @@
-﻿#include <windows.h>
+﻿#include "shell.h"
 #include <shellapi.h>
-#include <tlhelp32.h>
-#include <string>
+#include <future>
 #include <vector>
-#include <thread>
-#include <chrono>
-#include <atomic>
-#include <sstream>
-#include <io.h>
-#include <fcntl.h>
-
+#include "view.h"
 #pragma comment(lib, "shell32.lib")
-#pragma comment(lib, "advapi32.lib")
 
-class RobustExplorerManager {
-private:
-    HWND m_hMainWnd;
-    HWND m_hStatus;
-    HWND m_hRestartBtn;
-    HWND m_hKillBtn;
-    HWND m_hRefreshBtn;
-    HWND m_hAboutBtn;
-    HWND m_hExitBtn;
-    std::atomic<bool> m_bOperationInProgress;
+namespace {
+using shell::Action;
+constexpr wchar_t title[] = L"Explorer 重启工具";
+constexpr wchar_t windowClass[] = L"RobustExplorerRestarter";
+constexpr DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 
-public:
-    RobustExplorerManager() : m_hMainWnd(nullptr), m_hStatus(nullptr),
-        m_hRestartBtn(nullptr), m_hKillBtn(nullptr),
-        m_hRefreshBtn(nullptr), m_hAboutBtn(nullptr),
-        m_hExitBtn(nullptr), m_bOperationInProgress(false) {
+class Window {
+    HWND hwnd{};
+    UINT dpi = 96;
+    HWND hot{};
+    shell::Status status{shell::State::Unknown};
+    shell::Result feedback{0, L"重启前请先完成文件复制或移动"};
+    std::future<shell::Result> task;
+
+    int px(int n) const {
+        return MulDiv(n, dpi, 96);
     }
 
-    // 安全的进程查找
-    std::vector<DWORD> FindExplorerProcesses() {
-        std::vector<DWORD> pids;
-        HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-
-        if (hSnapshot == INVALID_HANDLE_VALUE) {
-            LogError(L"CreateToolhelp32Snapshot failed");
-            return pids;
-        }
-
-        // 使用RAII确保句柄释放
-        struct SnapshotGuard {
-            HANDLE handle;
-            SnapshotGuard(HANDLE h) : handle(h) {}
-            ~SnapshotGuard() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
-        } guard(hSnapshot);
-
-        PROCESSENTRY32 pe = { sizeof(PROCESSENTRY32) };
-
-        if (!Process32First(hSnapshot, &pe)) {
-            LogError(L"Process32First failed");
-            return pids;
-        }
-
-        do {
-            if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0) {
-                pids.push_back(pe.th32ProcessID);
-            }
-        } while (Process32Next(hSnapshot, &pe));
-
-        return pids;
+    void layout(int x, int y, UINT flags) {
+        RECT r{0, 0, px(view::width), px(view::height)};
+        AdjustWindowRectExForDpi(&r, style, FALSE, 0, dpi);
+        SetWindowPos(hwnd, nullptr, x, y, r.right - r.left, r.bottom - r.top,
+                     flags | SWP_NOZORDER | SWP_NOACTIVATE);
+        for (auto &c : view::controls)
+            MoveWindow(GetDlgItem(hwnd, c.id), px(c.x), px(c.y), px(c.w), px(c.h), TRUE);
+        InvalidateRect(hwnd, nullptr, TRUE);
     }
 
-    // 安全的进程终止
-    bool KillExplorer() {
-        auto pids = FindExplorerProcesses();
-        if (pids.empty()) {
-            LogInfo(L"No explorer processes found to kill");
-            return true; // 没有进程也算成功
+    void update() {
+        bool busy = task.valid();
+        if (!busy)
+            status = shell::inspect();
+        for (auto &c : view::controls) {
+            bool enabled = !busy || c.id == view::about;
+            if (c.id == int(Action::Start))
+                enabled &= status.state == shell::State::Stopped;
+            if (c.id == int(Action::Stop))
+                enabled &= status.state == shell::State::Running;
+            if (c.id == int(Action::Restart))
+                enabled &= status.state != shell::State::Unknown;
+            EnableWindow(GetDlgItem(hwnd, c.id), enabled);
         }
-
-        bool allKilled = true;
-        const int maxRetries = 3;
-        const DWORD waitTime = 1000; // 1秒
-
-        for (DWORD pid : pids) {
-            if (!KillProcessById(pid, maxRetries, waitTime)) {
-                allKilled = false;
-                LogError(L"Failed to kill explorer process: " + std::to_wstring(pid));
-            }
-        }
-
-        // 验证所有进程都已终止
-        auto remaining = FindExplorerProcesses();
-        if (!remaining.empty()) {
-            LogError(L"Some explorer processes still running: " + std::to_wstring(remaining.size()));
-            return false;
-        }
-
-        return allKilled;
+        InvalidateRect(hwnd, nullptr, FALSE);
     }
 
-    // 带重试的进程终止
-    bool KillProcessById(DWORD pid, int maxRetries, DWORD waitTime) {
-        for (int attempt = 0; attempt < maxRetries; ++attempt) {
-            HANDLE hProcess = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION,
-                FALSE, pid);
-            if (!hProcess) {
-                DWORD err = GetLastError();
-                if (err == ERROR_INVALID_PARAMETER) { // 进程已退出
-                    return true;
-                }
-                LogError(L"OpenProcess failed for PID: " + std::to_wstring(pid));
-                continue;
-            }
-
-            // RAII确保进程句柄释放
-            struct ProcessGuard {
-                HANDLE handle;
-                ProcessGuard(HANDLE h) : handle(h) {}
-                ~ProcessGuard() { if (handle) CloseHandle(handle); }
-            } guard(hProcess);
-
-            BOOL terminated = TerminateProcess(hProcess, 0);
-
-            if (terminated) {
-                // 等待进程退出
-                if (WaitForProcessExit(pid, waitTime)) {
-                    return true;
-                }
-            }
-
-            if (attempt < maxRetries - 1) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            }
-        }
-
-        return false;
-    }
-
-    // 等待进程退出
-    bool WaitForProcessExit(DWORD pid, DWORD timeoutMs) {
-        auto startTime = std::chrono::steady_clock::now();
-
-        while (std::chrono::steady_clock::now() - startTime <
-            std::chrono::milliseconds(timeoutMs)) {
-            auto pids = FindExplorerProcesses();
-            bool found = false;
-
-            for (DWORD existingPid : pids) {
-                if (existingPid == pid) {
-                    found = true;
-                    break;
-                }
-            }
-
-            if (!found) {
-                return true;
-            }
-
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-
-        return false;
-    }
-
-    // 安全的explorer启动
-    bool StartExplorer() {
-        SHELLEXECUTEINFO sei = { sizeof(SHELLEXECUTEINFO) };
-        sei.lpFile = L"explorer.exe";
-        sei.nShow = SW_SHOWNORMAL;
-        sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
-
-        if (!ShellExecuteEx(&sei)) {
-            LogError(L"ShellExecuteEx failed to start explorer");
-            return false;
-        }
-
-        if (sei.hProcess) {
-            // 等待explorer正常启动
-            DWORD waitResult = WaitForSingleObject(sei.hProcess, 10000); // 10秒超时
-            CloseHandle(sei.hProcess);
-
-            if (waitResult == WAIT_OBJECT_0) {
-                LogInfo(L"Explorer started successfully");
-                return true;
-            }
-            else if (waitResult == WAIT_TIMEOUT) {
-                LogWarning(L"Explorer start timeout, but process may be running");
-                return true; // 超时也可能成功启动了
-            }
-        }
-
-        return true; // 即使没有进程句柄，也可能启动成功
-    }
-
-    // 重启explorer
-    bool RestartExplorer() {
-        if (!KillExplorer()) {
-            return false;
-        }
-
-        // 确保完全停止
-        std::this_thread::sleep_for(std::chrono::seconds(2));
-
-        // 清理残留
-        auto remaining = FindExplorerProcesses();
-        for (DWORD pid : remaining) {
-            KillProcessById(pid, 1, 1000);
-        }
-
-        return StartExplorer();
-    }
-
-    // 异步重启操作
-    void AsyncRestartExplorer() {
-        if (m_bOperationInProgress.exchange(true)) {
-            LogWarning(L"Operation already in progress");
+    void command(int id) {
+        if (id == view::about) {
+            MessageBoxW(hwnd,
+                        L"Explorer 重启工具\nCopyright hurrieam (C) 2025\n\n"
+                        L"管理当前桌面的 Windows Explorer 外壳。\n"
+                        L"桌面消失时，可使用任务管理器运行 explorer.exe。",
+                        title, MB_ICONINFORMATION);
             return;
         }
-
-        std::thread([this]() {
-            this->ThreadSafeRestart();
-            }).detach();
-    }
-
-    // 线程安全的重启操作
-    void ThreadSafeRestart() {
+        if (task.valid())
+            return;
+        if (id == view::quit) {
+            DestroyWindow(hwnd);
+            return;
+        }
+        if (id == view::refresh) {
+            feedback = {0, L"已刷新桌面外壳状态"};
+            update();
+            return;
+        }
+        if (id < 101 || id > 103)
+            return;
+        Action action = Action(id);
+        const DWORD expectedPid = status.pid;
+        if (action == Action::Restart && status.state == shell::State::Stopped)
+            action = Action::Start;
+        if (action != Action::Start) {
+            if (status.state != shell::State::Running)
+                return;
+            const wchar_t *prompt =
+                action == Action::Stop
+                    ? L"强制终止资源管理器？\n\n桌面和任务栏可能消失，文件操作可能中断。\n可在本窗口点击“启动"
+                      L"”恢复。"
+                    : L"重启资源管理器？\n\n将强制结束桌面外壳并重新启动。正在复制或移动的文件可能受到影响。";
+            if (MessageBoxW(hwnd, prompt, title, MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES)
+                return;
+        }
         try {
-            UpdateStatus(L"正在安全重启 Explorer...");
+            task = std::async(std::launch::async, shell::execute, action, expectedPid);
+            feedback = {0, L"正在处理，请稍候…"};
+        } catch (...) {
+            feedback = {1, L"无法创建后台任务"};
+        }
+        update();
+    }
 
-            if (RestartExplorer()) {
-                // 验证重启成功
-                std::this_thread::sleep_for(std::chrono::seconds(3));
-                auto newProcesses = FindExplorerProcesses();
-
-                if (!newProcesses.empty()) {
-                    UpdateStatus(L"Explorer 重启成功!");
-                }
-                else {
-                    UpdateStatus(L"Explorer 可能启动失败");
-                }
+    void tick() {
+        if (task.valid()) {
+            if (task.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return;
+            try {
+                feedback = task.get();
+            } catch (...) {
+                feedback = {1, L"操作异常，请检查桌面状态"};
             }
-            else {
-                UpdateStatus(L"Explorer 重启失败，尝试紧急模式...");
-                EmergencyRestart();
-                std::this_thread::sleep_for(std::chrono::seconds(2));
-                UpdateStatus(L"已执行紧急重启操作");
-            }
+            update();
+            SetFocus(GetDlgItem(hwnd, status.state == shell::State::Stopped ? 102 : 101));
         }
-        catch (...) {
-            LogError(L"Unknown exception during explorer restart");
-            UpdateStatus(L"操作过程中发生异常");
-        }
-
-        m_bOperationInProgress = false;
-        EnableControls(true);
-    }
-
-    // 紧急模式重启
-    void EmergencyRestart() {
-        // 发送重启消息到任务栏
-        HWND hTaskbar = FindWindow(L"Shell_TrayWnd", NULL);
-        if (hTaskbar) {
-            PostMessage(hTaskbar, WM_COMMAND, 415, 0);
-        }
-
-        // 同时执行普通重启
-        RestartExplorer();
-    }
-
-    // 显示关于信息
-    void ShowAboutInfo() {
-        std::wstring aboutText =
-            L"Explorer 重启工具\n\n"
-            L"版本: 2.0 (增强版)\n"
-            L"作者: hurrieam\n"
-            L"Copyright hurrieam (C) 2025\n\n"
-            L"功能特性:\n"
-            L"• 安全重启 Windows Explorer\n"
-            L"• 强制终止无响应进程\n"
-            L"• 实时状态监控\n"
-            L"• 线程安全操作\n"
-            L"• 异常恢复机制\n\n"
-            L"改进的健壮性特性:\n"
-            L"✓ 资源自动管理(RAII)\n"
-            L"✓ 异常安全处理\n"
-            L"✓ 操作超时控制\n"
-            L"✓ 进程状态验证\n"
-            L"✓ 线程安全UI更新";
-
-        MessageBox(m_hMainWnd, aboutText.c_str(), L"关于 Explorer 重启工具", MB_ICONINFORMATION | MB_OK);
-    }
-
-    // 退出程序
-    void ExitProgram() {
-        if (m_bOperationInProgress) {
-            if (MessageBox(m_hMainWnd,
-                L"当前有操作正在进行中，确定要退出吗？",
-                L"确认退出",
-                MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                DestroyWindow(m_hMainWnd);
-            }
-        }
-        else {
-            DestroyWindow(m_hMainWnd);
+        POINT pt{};
+        GetCursorPos(&pt);
+        HWND next = WindowFromPoint(pt);
+        if (!IsChild(hwnd, next))
+            next = nullptr;
+        if (next != hot) {
+            if (hot)
+                InvalidateRect(hot, nullptr, FALSE);
+            hot = next;
+            if (hot)
+                InvalidateRect(hot, nullptr, FALSE);
         }
     }
 
-    // 日志功能
-    void LogError(const std::wstring& message) {
-        OutputDebugString((L"ERROR: " + message + L"\n").c_str());
-    }
-
-    void LogWarning(const std::wstring& message) {
-        OutputDebugString((L"WARNING: " + message + L"\n").c_str());
-    }
-
-    void LogInfo(const std::wstring& message) {
-        OutputDebugString((L"INFO: " + message + L"\n").c_str());
-    }
-
-    // UI更新（线程安全）
-    void UpdateStatus(const std::wstring& status) {
-        if (m_hStatus) {
-            PostMessage(m_hMainWnd, WM_USER + 100, 0, (LPARAM)new std::wstring(status));
-        }
-    }
-
-    // 处理自定义UI更新消息
-    void HandleStatusUpdate(const std::wstring& status) {
-        if (m_hStatus) {
-            SetWindowText(m_hStatus, status.c_str());
-        }
-    }
-
-    // 启用/禁用控件（线程安全）
-    void EnableControls(bool enable) {
-        PostMessage(m_hMainWnd, WM_USER + 101, (WPARAM)enable, 0);
-    }
-
-    // 处理控件启用/禁用消息
-    void HandleEnableControls(bool enable) {
-        if (m_hRestartBtn) EnableWindow(m_hRestartBtn, enable);
-        if (m_hKillBtn) EnableWindow(m_hKillBtn, enable);
-        if (m_hRefreshBtn) EnableWindow(m_hRefreshBtn, enable);
-        if (m_hAboutBtn) EnableWindow(m_hAboutBtn, enable);
-        if (m_hExitBtn) EnableWindow(m_hExitBtn, enable);
-    }
-
-    // 创建GUI界面
-    bool CreateGUI() {
-        HINSTANCE hInstance = GetModuleHandle(NULL);
-
-        // 注册窗口类
-        WNDCLASSEX wc = { sizeof(WNDCLASSEX) };
-        wc.style = CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc = WindowProc;
-        wc.hInstance = hInstance;
-        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-        wc.lpszClassName = L"RobustExplorerRestarter";
-        wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
-
-        if (!RegisterClassEx(&wc)) {
-            return false;
-        }
-
-        // 创建主窗口 - 增加高度以容纳退出按钮
-        m_hMainWnd = CreateWindowEx(
-            0, L"RobustExplorerRestarter", L"Explorer 重启工具 v2.0",
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-            CW_USEDEFAULT, CW_USEDEFAULT, 450, 350,
-            NULL, NULL, hInstance, this
-        );
-
-        if (!m_hMainWnd) return false;
-
-        // 创建子控件
-        CreateWindow(L"STATIC", L"Windows Explorer 重启工具 - 增强版",
-            WS_VISIBLE | WS_CHILD | SS_CENTER,
-            10, 15, 420, 20, m_hMainWnd, NULL, hInstance, NULL);
-
-        CreateWindow(L"STATIC", L"当资源管理器卡死或无响应时使用此工具",
-            WS_VISIBLE | WS_CHILD | SS_CENTER,
-            10, 40, 420, 20, m_hMainWnd, NULL, hInstance, NULL);
-
-        m_hRestartBtn = CreateWindow(L"BUTTON", L"安全重启 Explorer",
-            WS_VISIBLE | WS_CHILD | BS_DEFPUSHBUTTON,
-            50, 70, 340, 35, m_hMainWnd,
-            (HMENU)1, hInstance, NULL);
-
-        m_hKillBtn = CreateWindow(L"BUTTON", L"强制终止 Explorer",
-            WS_VISIBLE | WS_CHILD,
-            50, 115, 340, 35, m_hMainWnd,
-            (HMENU)2, hInstance, NULL);
-
-        m_hRefreshBtn = CreateWindow(L"BUTTON", L"刷新状态",
-            WS_VISIBLE | WS_CHILD,
-            50, 160, 165, 30, m_hMainWnd,
-            (HMENU)3, hInstance, NULL);
-
-        m_hAboutBtn = CreateWindow(L"BUTTON", L"关于",
-            WS_VISIBLE | WS_CHILD,
-            235, 160, 155, 30, m_hMainWnd,
-            (HMENU)4, hInstance, NULL);
-
-        m_hExitBtn = CreateWindow(L"BUTTON", L"退出程序",
-            WS_VISIBLE | WS_CHILD,
-            50, 200, 340, 35, m_hMainWnd,
-            (HMENU)5, hInstance, NULL);
-
-        m_hStatus = CreateWindow(L"STATIC", L"就绪 - 点击刷新状态查看当前状态",
-            WS_VISIBLE | WS_CHILD | SS_CENTER | SS_SUNKEN,
-            10, 245, 420, 40, m_hMainWnd,
-            NULL, hInstance, NULL);
-
-        // 版权信息
-        CreateWindow(L"STATIC", L"Copyright hurrieam (C) 2025",
-            WS_VISIBLE | WS_CHILD | SS_CENTER,
-            10, 295, 420, 20, m_hMainWnd, NULL, hInstance, NULL);
-
-        ShowWindow(m_hMainWnd, SW_SHOW);
-        UpdateWindow(m_hMainWnd);
-
-        return true;
-    }
-
-    // 窗口过程
-    static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
-        RobustExplorerManager* pThis = nullptr;
-
-        if (uMsg == WM_NCCREATE) {
-            CREATESTRUCT* pCreate = (CREATESTRUCT*)lParam;
-            pThis = (RobustExplorerManager*)pCreate->lpCreateParams;
-            SetWindowLongPtr(hwnd, GWLP_USERDATA, (LONG_PTR)pThis);
-        }
-        else {
-            pThis = (RobustExplorerManager*)GetWindowLongPtr(hwnd, GWLP_USERDATA);
-        }
-
-        if (pThis) {
-            return pThis->HandleMessage(hwnd, uMsg, wParam, lParam);
-        }
-
-        return DefWindowProc(hwnd, uMsg, wParam, lParam);
-    }
-
-    LRESULT HandleMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
-        switch (uMsg) {
-        case WM_COMMAND: {
-            if (m_bOperationInProgress && LOWORD(wParam) != 4 && LOWORD(wParam) != 5) {
-                MessageBeep(MB_ICONWARNING);
-                return 0;
-            }
-
-            int id = LOWORD(wParam);
-            switch (id) {
-            case 1: // 安全重启
-                EnableControls(false);
-                AsyncRestartExplorer();
-                break;
-
-            case 2: // 强制终止
-                EnableControls(false);
-                std::thread([this]() {
-                    this->ThreadSafeKill();
-                    }).detach();
-                break;
-
-            case 3: // 刷新状态
-                UpdateExplorerStatus();
-                break;
-
-            case 4: // 关于
-                ShowAboutInfo();
-                break;
-
-            case 5: // 退出程序
-                ExitProgram();
-                break;
-            }
-            break;
-        }
-
-        case WM_USER + 100: // 状态更新消息
+    template <class Draw> void paint(HDC dc, RECT area, Draw draw) {
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bitmap = CreateCompatibleBitmap(dc, area.right, area.bottom);
+        auto old = SelectObject(mem, bitmap);
         {
-            std::wstring* pStatus = (std::wstring*)lParam;
-            if (pStatus) {
-                HandleStatusUpdate(*pStatus);
-                delete pStatus;
-            }
+            Gdiplus::Graphics graphics(mem);
+            graphics.SetPageUnit(Gdiplus::UnitPixel);
+            graphics.ScaleTransform(dpi / 96.f, dpi / 96.f);
+            draw(graphics);
         }
-        break;
+        BitBlt(dc, 0, 0, area.right, area.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bitmap);
+        DeleteDC(mem);
+    }
 
-        case WM_USER + 101: // 控件启用/禁用消息
-            HandleEnableControls(wParam != 0);
-            break;
-
-        case WM_CLOSE:
-            ExitProgram();
+    LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
+        switch (msg) {
+        case WM_CREATE:
+            dpi = GetDpiForWindow(hwnd);
+            for (auto &c : view::controls)
+                if (!CreateWindowW(L"BUTTON", c.title, WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 0,
+                                   0, 0, 0, hwnd, HMENU(INT_PTR(c.id)), GetModuleHandleW(nullptr), nullptr))
+                    return -1;
+            layout(0, 0, SWP_NOMOVE);
+            update();
+            if (!SetTimer(hwnd, 1, 80, nullptr) || !SetTimer(hwnd, 2, 2500, nullptr))
+                return -1;
             return 0;
-
+        case WM_DPICHANGED: {
+            dpi = LOWORD(wp);
+            auto r = reinterpret_cast<RECT *>(lp);
+            layout(r->left, r->top, 0);
+            return 0;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT area{};
+            GetClientRect(hwnd, &area);
+            paint(dc, area, [&](auto &g) { view::panel(g, status, feedback, task.valid()); });
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM: {
+            auto item = reinterpret_cast<DRAWITEMSTRUCT *>(lp);
+            for (auto &c : view::controls)
+                if (c.id == int(item->CtlID))
+                    paint(item->hDC, item->rcItem,
+                          [&](auto &g) { view::button(g, c, item->itemState, hot == item->hwndItem); });
+            return TRUE;
+        }
+        case WM_TIMER:
+            if (wp == 1)
+                tick();
+            else if (!task.valid())
+                update();
+            return 0;
+        case WM_COMMAND:
+            if (HIWORD(wp) == BN_CLICKED && lp && GetDlgItem(hwnd, LOWORD(wp)) == HWND(lp) &&
+                IsWindowEnabled(HWND(lp)))
+                command(LOWORD(wp));
+            return 0;
+        case WM_CLOSE:
+            if (task.valid())
+                MessageBeep(MB_ICONWARNING);
+            else
+                DestroyWindow(hwnd);
+            return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
-            break;
-
-        default:
-            return DefWindowProc(hwnd, uMsg, wParam, lParam);
+            return 0;
         }
-        return 0;
+        return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
-    void ThreadSafeKill() {
-        try {
-            UpdateStatus(L"正在强制终止 Explorer...");
-            if (KillExplorer()) {
-                UpdateStatus(L"Explorer 已终止");
+    static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        auto self = reinterpret_cast<Window *>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        if (msg == WM_NCCREATE) {
+            self = static_cast<Window *>(reinterpret_cast<CREATESTRUCTW *>(lp)->lpCreateParams);
+            self->hwnd = h;
+            SetWindowLongPtrW(h, GWLP_USERDATA, LONG_PTR(self));
+        }
+        return self ? self->handle(msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
+    }
+
+  public:
+    int run(HINSTANCE instance) {
+        shell::Handle guard(CreateMutexW(nullptr, FALSE, L"Local\\RobustExplorerRestarterTool"), CloseHandle);
+        if (!guard)
+            return 1;
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            if (HWND other = FindWindowW(windowClass, nullptr)) {
+                ShowWindowAsync(other, SW_RESTORE);
+                SetForegroundWindow(other);
             }
-            else {
-                UpdateStatus(L"终止失败或没有运行中的 Explorer");
+            return 0;
+        }
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = proc;
+        wc.hInstance = instance;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = windowClass;
+        if (!RegisterClassW(&wc) ||
+            !CreateWindowW(windowClass, title, style, CW_USEDEFAULT, CW_USEDEFAULT, view::width, view::height,
+                           nullptr, nullptr, instance, this)) {
+            MessageBoxW(nullptr, L"无法创建窗口", title, MB_ICONERROR);
+            return 1;
+        }
+        ShowWindow(hwnd, SW_SHOW);
+        SetFocus(hwnd);
+        MSG msg{};
+        BOOL rc;
+        while ((rc = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB) {
+                SetFocus(GetNextDlgTabItem(hwnd, GetFocus() == hwnd ? nullptr : GetFocus(),
+                                           GetKeyState(VK_SHIFT) < 0));
+            } else if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN && IsChild(hwnd, msg.hwnd)) {
+                SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+            } else {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
         }
-        catch (...) {
-            UpdateStatus(L"操作过程中发生异常");
-        }
-        EnableControls(true);
-    }
-
-    void UpdateExplorerStatus() {
-        auto pids = FindExplorerProcesses();
-        if (!pids.empty()) {
-            UpdateStatus(L"Explorer 运行中 (" + std::to_wstring(pids.size()) + L" 个进程)");
-        }
-        else {
-            UpdateStatus(L"Explorer 未运行");
-        }
-    }
-
-    // 消息循环
-    int Run() {
-        MSG msg;
-        while (GetMessage(&msg, NULL, 0, 0)) {
-            TranslateMessage(&msg);
-            DispatchMessage(&msg);
-        }
-        return (int)msg.wParam;
+        return rc < 0 ? 1 : 0;
     }
 };
 
-// 防止多个实例运行
-bool IsAlreadyRunning() {
-    HANDLE hMutex = CreateMutex(NULL, TRUE, L"RobustExplorerRestarterTool");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        CloseHandle(hMutex);
-        return true;
+shell::Result cli(int argc, wchar_t **argv) {
+    if (argc != 2)
+        return {2, L"请只指定一个参数，使用 /help 查看帮助"};
+    std::wstring cmd = argv[1];
+    if (cmd == L"/restart" || cmd == L"-r")
+        return shell::execute(Action::Restart);
+    if (cmd == L"/kill" || cmd == L"-k")
+        return shell::execute(Action::Stop);
+    if (cmd == L"/start" || cmd == L"-s")
+        return shell::execute(Action::Start);
+    if (cmd == L"/status" || cmd == L"-st") {
+        auto status = shell::inspect();
+        if (status.state == shell::State::Unknown)
+            return shell::failure(L"无法查询桌面外壳", status.error);
+        if (status.state == shell::State::Stopped)
+            return {1, L"Explorer 桌面外壳未运行"};
+        return {0, L"Explorer 桌面外壳正在运行，PID " + std::to_wstring(status.pid)};
     }
-    return false;
+    if (cmd == L"/help" || cmd == L"-h" || cmd == L"/?")
+        return {0, L"Explorer 重启工具（无参数打开界面）\r\n"
+                   L"/status  -st  查询当前桌面外壳\r\n/start   -s   启动桌面外壳\r\n"
+                   L"/restart -r   强制终止并恢复桌面外壳\r\n/kill    -k   强制终止桌面外壳\r\n"
+                   L"/help    -h   显示帮助\r\n注意：终止和重启不询问确认，可能中断文件操作。"};
+    return {2, L"未知参数，请使用 /help 查看帮助"};
 }
 
-// 命令行接口
-int RunCommandLine(int argc, wchar_t* argv[]) {
-    RobustExplorerManager manager;
-
-    if (argc > 1) {
-        std::wstring cmd = argv[1];
-
-        if (cmd == L"/restart" || cmd == L"-r") {
-            wprintf(L"正在重启 Explorer...\n");
-            if (manager.RestartExplorer()) {
-                wprintf(L"Explorer 重启成功!\n");
-                return 0;
-            }
-            else {
-                wprintf(L"重启失败，尝试紧急模式...\n");
-                manager.EmergencyRestart();
-                wprintf(L"已执行紧急重启操作\n");
-                return 1;
-            }
-        }
-        else if (cmd == L"/kill" || cmd == L"-k") {
-            wprintf(L"正在终止 Explorer...\n");
-            if (manager.KillExplorer()) {
-                wprintf(L"Explorer 已终止\n");
-                return 0;
-            }
-            else {
-                wprintf(L"终止失败\n");
-                return 1;
-            }
-        }
-        else if (cmd == L"/start" || cmd == L"-s") {
-            wprintf(L"正在启动 Explorer...\n");
-            if (manager.StartExplorer()) {
-                wprintf(L"Explorer 启动成功!\n");
-                return 0;
-            }
-            else {
-                wprintf(L"启动失败\n");
-                return 1;
-            }
-        }
-        else if (cmd == L"/status" || cmd == L"-st") {
-            auto pids = manager.FindExplorerProcesses();
-            if (pids.size() > 0) {
-                wprintf(L"Explorer 正在运行 (%zu 个进程)\n", pids.size());
-                return 0;
-            }
-            else {
-                wprintf(L"Explorer 未运行\n");
-                return 1;
-            }
-        }
-        else if (cmd == L"/help" || cmd == L"-h" || cmd == L"/?") {
-            wprintf(L"Explorer 重启工具 v2.0 - Copyright hurrieam (C) 2025\n\n");
-            wprintf(L"使用方法:\n");
-            wprintf(L"  explorer_tool.exe           - 启动图形界面\n");
-            wprintf(L"  explorer_tool.exe /restart  - 安全重启 Explorer\n");
-            wprintf(L"  explorer_tool.exe /kill     - 强制终止 Explorer\n");
-            wprintf(L"  explorer_tool.exe /start    - 启动 Explorer\n");
-            wprintf(L"  explorer_tool.exe /status   - 显示 Explorer 状态\n");
-            wprintf(L"  explorer_tool.exe /help     - 显示此帮助信息\n");
-            return 0;
-        }
-        else {
-            wprintf(L"未知参数: %s\n", cmd.c_str());
-            wprintf(L"使用 /help 查看可用参数\n");
-            return 1;
-        }
+int output(shell::Result result) {
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!out || out == INVALID_HANDLE_VALUE) {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        out = GetStdHandle(STD_OUTPUT_HANDLE);
     }
+    result.message += L"\r\n";
+    DWORD mode, written;
+    auto data = result.message.c_str();
+    int n = int(result.message.size());
+    if (GetConsoleMode(out, &mode))
+        WriteConsoleW(out, data, n, &written, nullptr);
     else {
-        // 没有参数，启动GUI
-        if (!IsAlreadyRunning()) {
-            if (manager.CreateGUI()) {
-                return manager.Run();
-            }
-            else {
-                MessageBox(NULL, L"创建图形界面失败!", L"错误", MB_ICONERROR);
-                return 1;
-            }
-        }
-        else {
-            MessageBox(NULL, L"程序已经在运行中!", L"Explorer 重启工具", MB_ICONINFORMATION);
-            return 0;
-        }
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, data, n, nullptr, 0, nullptr, nullptr);
+        if (bytes <= 0)
+            return 1;
+        std::vector<char> utf8(bytes);
+        if (WideCharToMultiByte(CP_UTF8, 0, data, n, utf8.data(), bytes, nullptr, nullptr) != bytes)
+            return 1;
+        WriteFile(out, utf8.data(), bytes, &written, nullptr);
     }
+    return result.code;
 }
+} // namespace
 
-int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine, int nCmdShow) {
-    // 解析命令行参数
-    int argc;
-    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-
-    int result = 0;
-
-    // 只有在命令行模式下才附加控制台
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+    int argc = 0;
+    std::unique_ptr<wchar_t *, decltype(&LocalFree)> args(CommandLineToArgvW(GetCommandLineW(), &argc),
+                                                          LocalFree);
+    if (!args)
+        return 1;
     if (argc > 1) {
-        // 附加到父进程的控制台，或者创建新的控制台
-        if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
-            // 重定向标准输出
-            HANDLE hStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
-            if (hStdOut != INVALID_HANDLE_VALUE) {
-                int fd = _open_osfhandle((intptr_t)hStdOut, _O_TEXT);
-                if (fd != -1) {
-                    FILE* fp = _fdopen(fd, "w");
-                    if (fp) {
-                        *stdout = *fp;
-                        setvbuf(stdout, NULL, _IONBF, 0);
-                    }
-                }
-            }
-
-            // 重定向标准错误
-            HANDLE hStdErr = GetStdHandle(STD_ERROR_HANDLE);
-            if (hStdErr != INVALID_HANDLE_VALUE) {
-                int fd = _open_osfhandle((intptr_t)hStdErr, _O_TEXT);
-                if (fd != -1) {
-                    FILE* fp = _fdopen(fd, "w");
-                    if (fp) {
-                        *stderr = *fp;
-                        setvbuf(stderr, NULL, _IONBF, 0);
-                    }
-                }
-            }
+        try {
+            return output(cli(argc, args.get()));
+        } catch (...) {
+            return output({1, L"操作异常，请检查桌面状态"});
         }
     }
-
-    try {
-        result = RunCommandLine(argc, argv);
-    }
-    catch (...) {
-        if (argc > 1) {
-            wprintf(L"程序发生异常\n");
-        }
-        else {
-            MessageBox(NULL, L"程序发生异常，正在尝试紧急重启 Explorer...",
-                L"错误", MB_ICONERROR);
-        }
-        RobustExplorerManager manager;
-        manager.EmergencyRestart();
-        result = -1;
-    }
-
-    // 如果是命令行模式，等待用户按键后关闭控制台
-    if (argc > 1) {
-        wprintf(L"\n按任意键退出...");
-        _getwch(); // 等待按键
-        FreeConsole(); // 释放控制台
-    }
-
-    if (argv) {
-        LocalFree(argv);
-    }
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token;
+    if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok)
+        return 1;
+    int result = Window().run(instance);
+    Gdiplus::GdiplusShutdown(token);
     return result;
 }

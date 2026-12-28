@@ -1,128 +1,93 @@
-# Explorer 重启工具 (explorer_tool)
+# Explorer 重启工具
 
-一个使用纯Windows API开发的健壮、人性化的Windows Explorer重启工具，在Explorer卡死时也能轻松打开和使用。
+用于查询、重启、停止和恢复当前 Windows 桌面的资源管理器外壳。适合任务栏无响应、桌面图标消失或 Explorer 崩溃后没有自动恢复的情况。
 
-## 功能特性
+![工具窗口，显示外壳运行状态、进程 ID 和操作按钮](docs/preview.png)
 
-### 🚀 核心功能
-- **安全重启 Explorer** - 完整的重启流程，终止后自动启动
-- **强制终止 Explorer** - 仅终止不重启，用于特殊情况
-- **实时状态监控** - 显示Explorer当前运行状态
-- **紧急重启模式** - 在普通重启失败时的备用方案
+> **重启和强制终止都会直接结束外壳进程。** 桌面和任务栏可能暂时消失，文件夹窗口可能关闭，复制或移动可能中断。请先保存工作并等待文件操作完成。
 
-### 🛡️ 健壮性设计
-- **资源自动管理** - 使用RAII模式确保资源正确释放
-- **异常安全处理** - 完整的异常处理机制
-- **操作超时控制** - 防止操作无限期挂起
-- **进程状态验证** - 操作后验证执行结果
-- **线程安全操作** - 多线程环境下的安全保护
+## 快速使用
 
-### 🎯 用户体验
-- **双模式运行** - 图形界面和命令行两种使用方式
-- **无黑框干扰** - GUI模式下不显示控制台窗口
-- **操作状态反馈** - 实时显示操作进度和结果
-- **智能退出保护** - 操作中退出需要确认，防止误操作
-- **多实例防护** - 防止程序重复启动
+1. 按下方说明编译，双击 `x64\Release\explorer_tool.exe`。建议在需要修复的用户桌面中以普通权限运行。
+2. 查看状态和进程 ID。工具每 2.5 秒刷新一次，也可以点击 **刷新**。运行中表示找到了外壳进程，不代表它仍能响应操作。
+3. 桌面卡住时，点击 **重启资源管理器** 并确认。若显示 **已停止**，点击 **启动** 即可恢复。
+4. 只有希望暂时关闭外壳时才使用 **强制终止**。工具窗口会保留，Windows 也可能自行恢复外壳。
 
-## 使用方法
+支持 Tab 和 Shift+Tab 切换按钮，空格或 Enter 执行。操作期间暂时禁止关闭窗口。再次启动图形界面会尝试激活已有窗口。
 
-### 图形界面模式
-直接双击 `explorer_tool.exe` 启动图形界面：
+### 桌面消失后如何恢复
 
-```
-explorer_tool.exe
+按 **Ctrl+Shift+Esc** 打开任务管理器，选择 **运行新任务**（部分版本位于 **文件** 菜单），输入 `explorer.exe` 并确认。也可以在此输入工具的完整路径打开界面。
+
+## 构建
+
+目标环境为 Windows 10 1703 及以上或 Windows 11，使用 Win32 和 GDI+。项目配置为 C++17、Unicode、UTF-8 源文件和 Windows 子系统。
+
+安装 Visual Studio 或 Build Tools，选择 **使用 C++ 的桌面开发**，确保包含 **MSVC v145** 和 Windows SDK 10.0。打开 `explorer_tool.sln`，选择 `Release | x64`，生成解决方案。也可在 Visual Studio Developer PowerShell 中从仓库根目录执行：
+
+```powershell
+msbuild .\explorer_tool.sln /m /p:Configuration=Release /p:Platform=x64
+.\x64\Release\explorer_tool.exe
 ```
 
-### 命令行模式
-支持多种命令行参数：
+解决方案平台可选 `x64` 和 `x86`，后者映射到项目的 `Win32`，输出在 `Release\`。调试构建将 `Release` 换成 `Debug`。若提示 MSB8020，请检查 v145 工具集是否安装。
 
+## 命令行
+
+无参数时打开图形界面。每次只接受一个参数，区分大小写。**命令行重启和终止直接执行，不弹出确认框。**
+
+| 参数 | 简写 | 行为 |
+| --- | --- | --- |
+| `/status` | `-st` | 查询当前桌面外壳，运行时输出 PID |
+| `/start` | `-s` | 启动外壳，已运行时直接返回成功 |
+| `/restart` | `-r` | 强制终止后恢复外壳，已停止时直接启动 |
+| `/kill` | `-k` | 强制终止外壳，已停止时直接返回成功 |
+| `/help` | `-h`、`/?` | 输出帮助 |
+
+程序使用 Windows 子系统。PowerShell 中可用管道等待输出，脚本需要可靠获取退出码时使用 `Start-Process -Wait`。
+
+```powershell
+$exe = '.\x64\Release\explorer_tool.exe'
+& $exe /help | Out-String
+$p = Start-Process -FilePath $exe -ArgumentList '/status' -Wait -PassThru -RedirectStandardOutput .\status.txt
+Get-Content .\status.txt -Encoding UTF8
+$p.ExitCode
 ```
-# 安全重启 Explorer
-explorer_tool.exe /restart
 
-# 强制终止 Explorer
-explorer_tool.exe /kill
+重定向输出采用 UTF-8。命令完成后直接退出，无需按键。
 
-# 启动 Explorer
-explorer_tool.exe /start
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 操作成功、帮助已输出或查询到运行中的外壳 |
+| `1` | 查询时外壳未运行、无法验证状态、操作失败或已有操作进行中。请结合输出判断 |
+| `2` | 未知参数或参数过多 |
 
-# 显示 Explorer 状态
-explorer_tool.exe /status
+## 工作原理与限制
 
-# 显示帮助信息
-explorer_tool.exe /help
+- 通过 `GetShellWindow` 定位当前桌面的外壳，核对进程路径是否为 Windows 目录下的 `explorer.exe`。不会按名称批量结束其他用户或独立文件夹窗口的进程。因此单个文件夹窗口卡死时，重启桌面外壳未必有效。
+- 如果显示 **状态未知**，可能是权限不足、使用了其他桌面外壳或进程正在切换。请稍后刷新，检查错误码和当前登录环境。没有交互桌面的会话可能显示 **已停止**。
+- 图形界面和命令行共享会话内的操作锁。终止后最多等待原进程退出 5 秒，再观察约 1.5 秒。如果 Windows 已自动恢复，重启会接受新进程，终止会提示未保持停止并返回 `1`。
+- 启动后最多等待约 10 秒确认外壳出现。超时后先刷新状态，仍无桌面时使用任务管理器恢复。
+
+## 测试
+
+从仓库根目录运行只读冒烟测试，检查帮助、状态、别名、参数错误、退出码和 UTF-8 输出：
+
+```powershell
+.\tests\smoke.ps1
+.\tests\smoke.ps1 -Exe .\Release\explorer_tool.exe
 ```
 
-## 技术特点
-
-### 架构设计
-- **纯Windows API** - 无额外依赖，兼容性好
-- **C++标准库** - 使用现代C++特性
-- **多线程安全** - 异步操作不阻塞UI
-- **消息驱动** - 线程间安全通信
-
-### 错误处理
-- **分级日志系统** - 详细的调试信息输出
-- **优雅降级** - 主方案失败时使用备用方案
-- **用户反馈** - 清晰的操作状态提示
-- **异常恢复** - 崩溃前尝试紧急恢复
-
-## 编译说明
-
-### 环境要求
-- Windows 7 或更高版本
-- Visual Studio 2019+ 或 MinGW
-- C++17 支持
-
-### 编译命令
-```bash
-# 使用MSVC编译
-cl explorer_tool.cpp /Fe:explorer_tool.exe user32.lib shell32.lib advapi32.lib
-
-# 使用MinGW编译
-g++ -o explorer_tool.exe explorer_tool.cpp -luser32 -lshell32 -ladvapi32 -std=c++17
-```
+测试不会启动、重启或终止 Explorer。需要验证完整流程时，建议使用可还原的 Windows 虚拟机，确认取消操作后 PID 不变、重启后桌面恢复且 PID 更新、停止后可重新启动，并检查系统自动恢复时的提示。
 
 ## 项目结构
 
-```
-explorer_tool/
-├── explorer_tool.cpp    # 主程序源代码
-├── README.md           # 项目说明文档
-└── explorer_tool.exe   # 编译后的可执行文件
-```
+| 文件 | 职责 |
+| --- | --- |
+| `explorer_tool.sln`、`explorer_tool/explorer_tool.vcxproj` | 解决方案和构建配置 |
+| `explorer_tool/main.cpp` | 窗口消息、异步任务、命令行和程序入口 |
+| `explorer_tool/shell.h` | 外壳识别、进程操作和结果验证 |
+| `explorer_tool/view.h` | 布局、主题颜色和 GDI+ 绘制 |
+| `tests/smoke.ps1` | 只读命令行测试 |
 
-## 版权信息
-
-**Copyright hurrieam (C) 2025**
-
-## 版本历史
-
-### v2.0 (增强版)
-- 添加退出程序按钮
-- 改进控制台窗口管理
-- 增强异常处理机制
-- 优化用户界面布局
-
-### v1.0 (基础版)
-- 基础Explorer重启功能
-- 图形界面和命令行支持
-- 基本的健壮性特性
-
-## 适用场景
-
-- Windows Explorer无响应或卡死
-- 桌面图标或任务栏异常
-- 文件资源管理器崩溃
-- 系统界面刷新问题
-
-## 注意事项
-
-- 程序需要管理员权限以终止系统进程
-- 重启Explorer会暂时影响桌面和任务栏
-- 建议保存所有工作后再进行操作
-
----
-
-*使用纯Windows API开发，兼容性好，运行稳定可靠*
-```
+Copyright hurrieam (C) 2025
